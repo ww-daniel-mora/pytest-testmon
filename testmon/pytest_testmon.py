@@ -17,6 +17,12 @@ from _pytest.config import ExitCode, Config
 from _pytest.terminal import TerminalReporter
 
 from testmon.configure import TmConf
+from testmon.proofs import ProofSession
+
+try:
+    from xdist.scheduler import LoadFileScheduling
+except ImportError:
+    LoadFileScheduling = None
 
 from testmon.testmon_core import (
     TestmonCollector,
@@ -215,6 +221,22 @@ def get_running_as(config):
 
 
 def register_plugins(config, should_select, should_collect, cov_plugin):
+    config.testmon_proofs = None
+    manifest = os.environ.get("TESTMON_PROOF_MANIFEST")
+    if manifest and should_collect and get_running_as(config) != "worker":
+        data = config.testmon_data
+        if data.proof_protocol != 1:
+            raise pytest.UsageError(
+                "A proof manifest requires a proof-capable Testmon server"
+            )
+        if get_running_as(config) == "controller" and config.option.dist != "loadfile":
+            raise pytest.UsageError(
+                "Testmon proof claims require xdist --dist loadfile"
+            )
+        recheck = set(data.failed_test_names) if should_select else None
+        config.testmon_proofs = ProofSession.from_file(
+            data.db.proof_call, data.exec_id, manifest, recheck
+        )
     if should_select or should_collect:
         config.pluginmanager.register(
             TestmonSelect(
@@ -235,11 +257,46 @@ def register_plugins(config, should_select, should_collect, cov_plugin):
                 ),
                 config.testmon_data,
                 running_as=get_running_as(config),
+                proofs=config.testmon_proofs,
             ),
             "TestmonCollect",
         )
     if (should_select or should_collect) and config.pluginmanager.hasplugin("xdist"):
         config.pluginmanager.register(TestmonXdistSync(sync=should_collect))
+
+
+if LoadFileScheduling is not None:
+
+    class ProofLoadFileScheduling(LoadFileScheduling):
+        def __init__(self, config, log):
+            super().__init__(config, log)
+            self.proofs = config.testmon_proofs
+            self.filtered_proofs = False
+
+        def _assign_work_unit(self, node):
+            if not self.filtered_proofs:
+                reused = self.proofs.select(self.collection)
+                for scope, group in list(self.workqueue.items()):
+                    pending = {
+                        test: done for test, done in group.items() if test not in reused
+                    }
+                    if pending:
+                        self.workqueue[scope] = pending
+                    else:
+                        del self.workqueue[scope]
+                self.filtered_proofs = True
+            if self.workqueue:
+                super()._assign_work_unit(node)
+
+
+@pytest.hookimpl(optionalhook=True, tryfirst=True)
+def pytest_xdist_make_scheduler(config, log):
+    if (
+        LoadFileScheduling is not None
+        and getattr(config, "testmon_proofs", None) is not None
+    ):
+        return ProofLoadFileScheduling(config, log)
+    return None
 
 
 def pytest_configure(config):
@@ -354,11 +411,17 @@ def pytest_unconfigure(config):
 
 class TestmonCollect:
     def __init__(
-        self, testmon, testmon_data: TestmonData, running_as="single", cov_plugin=None
+        self,
+        testmon,
+        testmon_data: TestmonData,
+        running_as="single",
+        cov_plugin=None,
+        proofs=None,
     ):
         self.testmon_data: TestmonData = testmon_data
         self.testmon: TestmonCollector = testmon
         self._running_as = running_as
+        self.proofs = proofs
 
         self.reports = defaultdict(lambda: {})
         self.raw_test_names = []
@@ -410,6 +473,8 @@ class TestmonCollect:
 
         self.reports[report.nodeid][report.when] = report
         if report.when == "teardown" and hasattr(report, "nodes_files_lines"):
+            if self.proofs is not None:
+                self.proofs.report(report.nodeid, self.reports[report.nodeid])
             if report.nodes_files_lines:
                 test_executions_fingerprints = self.testmon_data.get_tests_fingerprints(
                     report.nodes_files_lines, self.reports
@@ -430,6 +495,13 @@ class TestmonCollect:
 
     def pytest_sessionfinish(self, session):  # pylint: disable=unused-argument
         if self._running_as in ("single", "controller"):
+            if self.proofs is not None:
+                try:
+                    self.proofs.finish()
+                except Exception as error:
+                    pytest.exit(
+                        f"Could not finish Testmon proofs: {error}", returncode=2
+                    )
             self.testmon_data.db.finish_execution(
                 self.testmon_data.exec_id,
                 time.time() - self._sessionstarttime,
@@ -515,6 +587,12 @@ class TestmonSelect:
             for test_name in testmon_data.stable_test_names
             if test_name not in failing_test_names
         ]
+        proofs = getattr(config, "testmon_proofs", None)
+        if proofs is not None:
+            self.deselected_files = []
+            self.deselected_tests = [
+                node for node in self.deselected_tests if node not in proofs.manifest
+            ]
 
     @property
     def avg_durations(self):
@@ -540,6 +618,11 @@ class TestmonSelect:
 
         sort_items_by_duration(selected, self.avg_durations)
 
+        proofs = getattr(self.config, "testmon_proofs", None)
+        if proofs is not None and get_running_as(config) == "single":
+            reused = proofs.select([item.nodeid for item in items])
+            deselected.extend(item for item in selected if item.nodeid in reused)
+            selected = [item for item in selected if item.nodeid not in reused]
         if self.config.testmon_config.select:
             items[:] = selected
             session.config.hook.pytest_deselected(
@@ -551,13 +634,24 @@ class TestmonSelect:
 
     @pytest.hookimpl(trylast=True)
     def pytest_sessionfinish(self, session, exitstatus):
-        if len(self.deselected_tests) and exitstatus == ExitCode.NO_TESTS_COLLECTED:
+        proofs = getattr(self.config, "testmon_proofs", None)
+        if (
+            self.deselected_tests or (proofs is not None and proofs.reused)
+        ) and exitstatus == ExitCode.NO_TESTS_COLLECTED:
             session.exitstatus = ExitCode.OK
 
     @pytest.hookimpl(trylast=True)
     def pytest_terminal_summary(self):
         if self._interrupted or self.testmon_data is None:
             return
+
+        proofs = getattr(self.config, "testmon_proofs", None)
+        if proofs is not None and proofs.reused:
+            terminal = self.config.pluginmanager.get_plugin("terminalreporter")
+            if terminal is not None:
+                terminal.write_line(
+                    f"Testmon reused {len(proofs.reused)} certified test proofs"
+                )
 
         if not self.config.option.verbose >= 2:
             return

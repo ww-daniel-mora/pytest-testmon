@@ -4,6 +4,7 @@ import random
 import sys
 import sysconfig
 import textwrap
+from threading import Lock
 from functools import lru_cache
 from collections import defaultdict
 import http.client
@@ -199,6 +200,7 @@ class RemoteDB:
 
     def __init__(self, proxy):
         self._proxy = proxy
+        self._lock = Lock()
         self.lenient = False
         self.failed = False
 
@@ -206,7 +208,7 @@ class RemoteDB:
         def call(*args):
             if not self.failed:
                 try:
-                    return getattr(self._proxy, name)(*args)
+                    return self.proof_call(name, *args)
                 except REMOTE_ERRORS as exc:
                     if not self.lenient:
                         raise
@@ -219,6 +221,10 @@ class RemoteDB:
             return self.NO_DATA.get(name, lambda: None)()
 
         return call
+
+    def proof_call(self, name, *args):
+        with self._lock:
+            return getattr(self._proxy, name)(*args)
 
     def close(self):
         try:
@@ -324,6 +330,7 @@ class TestmonData:  # pylint: disable=too-many-instance-attributes
 
     def _set_execution(self, result):
         self.exec_id = result["exec_id"]
+        self.proof_protocol = result.get("proof_protocol", 0)
         self.system_packages_change = result["packages_changed"]
         self.files_of_interest = result["filenames"]
 
